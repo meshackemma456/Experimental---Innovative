@@ -6,11 +6,14 @@
 (define-constant err-unauthorized (err u104))
 (define-constant err-data-corrupted (err u105))
 (define-constant err-invalid-signature (err u106))
+(define-constant err-data-expired (err u107))
+(define-constant err-invalid-expiration (err u108))
 
 (define-data-var contract-active bool true)
 (define-data-var next-data-id uint u0)
 (define-data-var total-data-entries uint u0)
 (define-data-var integrity-checks-count uint u0)
+(define-data-var expired-data-count uint u0)
 
 (define-map data-registry
     { data-id: uint }
@@ -21,6 +24,7 @@
         verified: bool,
         access-level: uint,
         description: (string-ascii 256),
+        expires-at: (optional uint),
     }
 )
 
@@ -109,13 +113,37 @@
     )
 )
 
+(define-private (is-data-expired (data-id uint))
+    (let ((data-info (map-get? data-registry { data-id: data-id })))
+        (match data-info
+            some-data 
+                (let ((current-time (unwrap-panic (get-stacks-block-info? time (- stacks-block-height u1)))))
+                    (match (get expires-at some-data)
+                        some-expiry (> current-time some-expiry)
+                        false
+                    )
+                )
+            false
+        )
+    )
+)
+
+(define-private (validate-expiration-time (expiry-time uint))
+    (let ((current-time (unwrap-panic (get-stacks-block-info? time (- stacks-block-height u1)))))
+        (> expiry-time current-time)
+    )
+)
+
 (define-read-only (get-data-info (data-id uint))
     (map-get? data-registry { data-id: data-id })
 )
 
 (define-read-only (get-data-content (data-id uint))
     (if (can-access-data tx-sender data-id)
-        (ok (map-get? data-content { data-id: data-id }))
+        (if (is-data-expired data-id)
+            err-data-expired
+            (ok (map-get? data-content { data-id: data-id }))
+        )
         err-unauthorized
     )
 )
@@ -137,6 +165,7 @@
         integrity-checks: (var-get integrity-checks-count),
         contract-active: (var-get contract-active),
         next-id: (var-get next-data-id),
+        expired-entries: (var-get expired-data-count),
     }
 )
 
@@ -180,6 +209,39 @@
             verified: true,
             access-level: access-level,
             description: description,
+            expires-at: none,
+        })
+
+        (map-set data-content { data-id: data-id } { content: content })
+
+        (var-set total-data-entries (+ (var-get total-data-entries) u1))
+        (ok data-id)
+    )
+)
+
+(define-public (store-data-with-expiration
+        (content (string-utf8 1024))
+        (description (string-ascii 256))
+        (access-level uint)
+        (expiry-time uint)
+    )
+    (let (
+            (data-id (increment-data-id))
+            (content-hash (generate-data-hash content))
+            (current-time (unwrap-panic (get-stacks-block-info? time (- stacks-block-height u1))))
+        )
+        (asserts! (is-contract-active) err-owner-only)
+        (asserts! (<= access-level u3) err-unauthorized)
+        (asserts! (validate-expiration-time expiry-time) err-invalid-expiration)
+
+        (map-set data-registry { data-id: data-id } {
+            owner: tx-sender,
+            data-hash: content-hash,
+            timestamp: current-time,
+            verified: true,
+            access-level: access-level,
+            description: description,
+            expires-at: (some expiry-time),
         })
 
         (map-set data-content { data-id: data-id } { content: content })
@@ -418,6 +480,7 @@
                     verified: true,
                     access-level: (get access-level data-item),
                     description: (get description data-item),
+                    expires-at: none,
                 })
 
                 (map-set data-content { data-id: data-id } { content: (get content data-item) })
@@ -541,6 +604,7 @@
             verified: true,
             access-level: u2,
             description: checkpoint-name,
+            expires-at: none,
         })
 
         (map-set data-content { data-id: checkpoint-id } { content: checkpoint-data })
@@ -578,4 +642,152 @@
         (asserts! (can-access-data tx-sender checkpoint-id) err-unauthorized)
         (ok (is-eq checkpoint-content original-data))
     )
+)
+
+(define-read-only (check-data-expiration (data-id uint))
+    (ok (is-data-expired data-id))
+)
+
+(define-read-only (get-expiration-info (data-id uint))
+    (let ((data-info (unwrap! (map-get? data-registry { data-id: data-id }) err-not-found)))
+        (ok {
+            data-id: data-id,
+            expires-at: (get expires-at data-info),
+            is-expired: (is-data-expired data-id),
+        })
+    )
+)
+
+(define-public (set-data-expiration (data-id uint) (expiry-time uint))
+    (let (
+            (data-info (unwrap! (map-get? data-registry { data-id: data-id }) err-not-found))
+            (current-time (unwrap-panic (get-stacks-block-info? time (- stacks-block-height u1))))
+        )
+        (asserts! (is-contract-active) err-owner-only)
+        (asserts! (is-eq tx-sender (get owner data-info)) err-unauthorized)
+        (asserts! (validate-expiration-time expiry-time) err-invalid-expiration)
+
+        (map-set data-registry { data-id: data-id }
+            (merge data-info {
+                expires-at: (some expiry-time),
+                timestamp: current-time,
+            })
+        )
+
+        (ok true)
+    )
+)
+
+(define-public (extend-data-expiration (data-id uint) (additional-time uint))
+    (let (
+            (data-info (unwrap! (map-get? data-registry { data-id: data-id }) err-not-found))
+            (current-expiry (get expires-at data-info))
+            (current-time (unwrap-panic (get-stacks-block-info? time (- stacks-block-height u1))))
+        )
+        (asserts! (is-contract-active) err-owner-only)
+        (asserts! (is-eq tx-sender (get owner data-info)) err-unauthorized)
+        (asserts! (> additional-time u0) err-invalid-expiration)
+
+        (let ((new-expiry (match current-expiry
+                some-expiry (+ some-expiry additional-time)
+                (+ current-time additional-time)
+            )))
+            (map-set data-registry { data-id: data-id }
+                (merge data-info {
+                    expires-at: (some new-expiry),
+                    timestamp: current-time,
+                })
+            )
+        )
+
+        (ok true)
+    )
+)
+
+(define-public (remove-data-expiration (data-id uint))
+    (let (
+            (data-info (unwrap! (map-get? data-registry { data-id: data-id }) err-not-found))
+            (current-time (unwrap-panic (get-stacks-block-info? time (- stacks-block-height u1))))
+        )
+        (asserts! (is-contract-active) err-owner-only)
+        (asserts! (is-eq tx-sender (get owner data-info)) err-unauthorized)
+
+        (map-set data-registry { data-id: data-id }
+            (merge data-info {
+                expires-at: none,
+                timestamp: current-time,
+            })
+        )
+
+        (ok true)
+    )
+)
+
+(define-public (cleanup-expired-data (data-id uint))
+    (let ((data-info (unwrap! (map-get? data-registry { data-id: data-id }) err-not-found)))
+        (asserts! (is-contract-active) err-owner-only)
+        (asserts! (or (is-eq tx-sender (get owner data-info)) (is-owner tx-sender)) err-unauthorized)
+        (asserts! (is-data-expired data-id) err-unauthorized)
+
+        (map-delete data-registry { data-id: data-id })
+        (map-delete data-content { data-id: data-id })
+
+        (var-set expired-data-count (+ (var-get expired-data-count) u1))
+        (var-set total-data-entries (- (var-get total-data-entries) u1))
+
+        (ok true)
+    )
+)
+
+(define-public (batch-cleanup-expired (data-ids (list 20 uint)))
+    (let ((results (map cleanup-single-expired data-ids)))
+        (asserts! (is-contract-active) err-owner-only)
+        (asserts! (is-owner tx-sender) err-unauthorized)
+        (ok results)
+    )
+)
+
+(define-private (cleanup-single-expired (data-id uint))
+    (if (is-data-expired data-id)
+        (begin
+            (map-delete data-registry { data-id: data-id })
+            (map-delete data-content { data-id: data-id })
+            (var-set expired-data-count (+ (var-get expired-data-count) u1))
+            (var-set total-data-entries (- (var-get total-data-entries) u1))
+            (ok true)
+        )
+        (ok false)
+    )
+)
+
+(define-read-only (find-expired-data-range (start-id uint) (end-id uint))
+    (let ((check-results (fold check-expiration-in-range (list start-id) (list))))
+        (asserts! (<= (- end-id start-id) u50) err-unauthorized)
+        (ok check-results)
+    )
+)
+
+(define-private (check-expiration-in-range (data-id uint) (acc (list 50 { data-id: uint, expired: bool })))
+    (let ((is-expired (is-data-expired data-id)))
+        (unwrap-panic (as-max-len? (append acc { data-id: data-id, expired: is-expired }) u50))
+    )
+)
+
+(define-public (auto-cleanup-expired-batch (start-id uint) (count uint))
+    (let (
+            (cleanup-list (list u0 u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15 u16 u17 u18 u19))
+            (target-ids (map add-to-base-id cleanup-list))
+        )
+        (asserts! (is-contract-active) err-owner-only)
+        (asserts! (is-owner tx-sender) err-unauthorized)
+        (asserts! (<= count u20) err-unauthorized)
+
+        (let ((results (map cleanup-single-expired target-ids)))
+            (ok results)
+        )
+    )
+)
+
+(define-private (add-to-base-id (offset uint))
+    (+ u0 offset)
 )

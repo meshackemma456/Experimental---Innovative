@@ -8,12 +8,15 @@
 (define-constant err-invalid-signature (err u106))
 (define-constant err-data-expired (err u107))
 (define-constant err-invalid-expiration (err u108))
+(define-constant err-invalid-version (err u109))
+(define-constant err-version-not-found (err u110))
 
 (define-data-var contract-active bool true)
 (define-data-var next-data-id uint u0)
 (define-data-var total-data-entries uint u0)
 (define-data-var integrity-checks-count uint u0)
 (define-data-var expired-data-count uint u0)
+(define-data-var total-versions-created uint u0)
 
 (define-map data-registry
     { data-id: uint }
@@ -25,6 +28,7 @@
         access-level: uint,
         description: (string-ascii 256),
         expires-at: (optional uint),
+        current-version: uint,
     }
 )
 
@@ -63,6 +67,25 @@
         authorized: bool,
         authorized-by: principal,
         timestamp: uint,
+    }
+)
+
+(define-map data-version-history
+    { data-id: uint, version: uint }
+    {
+        content: (string-utf8 1024),
+        data-hash: (buff 32),
+        timestamp: uint,
+        modified-by: principal,
+        change-reason: (string-ascii 128),
+    }
+)
+
+(define-map version-metadata
+    { data-id: uint }
+    {
+        total-versions: uint,
+        last-version-timestamp: uint,
     }
 )
 
@@ -210,6 +233,7 @@
             access-level: access-level,
             description: description,
             expires-at: none,
+            current-version: u0,
         })
 
         (map-set data-content { data-id: data-id } { content: content })
@@ -242,6 +266,7 @@
             access-level: access-level,
             description: description,
             expires-at: (some expiry-time),
+            current-version: u0,
         })
 
         (map-set data-content { data-id: data-id } { content: content })
@@ -481,6 +506,7 @@
                     access-level: (get access-level data-item),
                     description: (get description data-item),
                     expires-at: none,
+                    current-version: u0,
                 })
 
                 (map-set data-content { data-id: data-id } { content: (get content data-item) })
@@ -605,6 +631,7 @@
             access-level: u2,
             description: checkpoint-name,
             expires-at: none,
+            current-version: u0,
         })
 
         (map-set data-content { data-id: checkpoint-id } { content: checkpoint-data })
@@ -790,4 +817,228 @@
 
 (define-private (add-to-base-id (offset uint))
     (+ u0 offset)
+)
+
+(define-private (create-version-snapshot (data-id uint) (old-content (string-utf8 1024)) (old-hash (buff 32)) (version-num uint) (reason (string-ascii 128)))
+    (let ((current-time (unwrap-panic (get-stacks-block-info? time (- stacks-block-height u1)))))
+        (map-set data-version-history
+            { data-id: data-id, version: version-num }
+            {
+                content: old-content,
+                data-hash: old-hash,
+                timestamp: current-time,
+                modified-by: tx-sender,
+                change-reason: reason,
+            }
+        )
+        (var-set total-versions-created (+ (var-get total-versions-created) u1))
+        true
+    )
+)
+
+(define-read-only (get-version-history (data-id uint) (version uint))
+    (map-get? data-version-history { data-id: data-id, version: version })
+)
+
+(define-read-only (get-version-metadata (data-id uint))
+    (map-get? version-metadata { data-id: data-id })
+)
+
+(define-read-only (get-current-version-number (data-id uint))
+    (let ((data-info (map-get? data-registry { data-id: data-id })))
+        (match data-info
+            some-data (ok (get current-version some-data))
+            err-not-found
+        )
+    )
+)
+
+(define-public (update-data-with-version
+        (data-id uint)
+        (new-content (string-utf8 1024))
+        (change-reason (string-ascii 128))
+    )
+    (let (
+            (data-info (unwrap! (map-get? data-registry { data-id: data-id }) err-not-found))
+            (old-content-info (unwrap! (map-get? data-content { data-id: data-id }) err-not-found))
+            (old-content (get content old-content-info))
+            (old-hash (get data-hash data-info))
+            (current-version (get current-version data-info))
+            (new-version (+ current-version u1))
+            (new-hash (generate-data-hash new-content))
+            (current-time (unwrap-panic (get-stacks-block-info? time (- stacks-block-height u1))))
+        )
+        (asserts! (is-contract-active) err-owner-only)
+        (asserts! (is-eq tx-sender (get owner data-info)) err-unauthorized)
+        
+        (create-version-snapshot data-id old-content old-hash current-version change-reason)
+
+        (map-set data-content { data-id: data-id } { content: new-content })
+
+        (map-set data-registry { data-id: data-id }
+            (merge data-info {
+                data-hash: new-hash,
+                timestamp: current-time,
+                verified: false,
+                current-version: new-version,
+            })
+        )
+
+        (let ((metadata (default-to { total-versions: u0, last-version-timestamp: u0 }
+                (map-get? version-metadata { data-id: data-id }))))
+            (map-set version-metadata
+                { data-id: data-id }
+                {
+                    total-versions: (+ (get total-versions metadata) u1),
+                    last-version-timestamp: current-time,
+                }
+            )
+        )
+
+        (ok new-version)
+    )
+)
+
+(define-public (rollback-to-version (data-id uint) (version uint))
+    (let (
+            (data-info (unwrap! (map-get? data-registry { data-id: data-id }) err-not-found))
+            (version-info (unwrap! (map-get? data-version-history { data-id: data-id, version: version }) err-version-not-found))
+            (current-version (get current-version data-info))
+            (rollback-content (get content version-info))
+            (rollback-hash (get data-hash version-info))
+            (current-time (unwrap-panic (get-stacks-block-info? time (- stacks-block-height u1))))
+        )
+        (asserts! (is-contract-active) err-owner-only)
+        (asserts! (is-eq tx-sender (get owner data-info)) err-unauthorized)
+        (asserts! (< version current-version) err-invalid-version)
+
+        (map-set data-content { data-id: data-id } { content: rollback-content })
+
+        (map-set data-registry { data-id: data-id }
+            (merge data-info {
+                data-hash: rollback-hash,
+                timestamp: current-time,
+                verified: false,
+                current-version: (+ current-version u1),
+            })
+        )
+
+        (ok true)
+    )
+)
+
+(define-read-only (compare-versions (data-id uint) (version-1 uint) (version-2 uint))
+    (let (
+            (v1-info (unwrap! (map-get? data-version-history { data-id: data-id, version: version-1 }) err-version-not-found))
+            (v2-info (unwrap! (map-get? data-version-history { data-id: data-id, version: version-2 }) err-version-not-found))
+        )
+        (ok {
+            version-1: version-1,
+            version-2: version-2,
+            hash-1: (get data-hash v1-info),
+            hash-2: (get data-hash v2-info),
+            hashes-match: (is-eq (get data-hash v1-info) (get data-hash v2-info)),
+            timestamp-1: (get timestamp v1-info),
+            timestamp-2: (get timestamp v2-info),
+        })
+    )
+)
+
+(define-read-only (get-version-count (data-id uint))
+    (let ((metadata (map-get? version-metadata { data-id: data-id })))
+        (match metadata
+            some-meta (ok (get total-versions some-meta))
+            (ok u0)
+        )
+    )
+)
+
+(define-public (list-version-changes (data-id uint) (versions (list 10 uint)))
+    (let ((version-list (map get-single-version-info versions)))
+        (ok version-list)
+    )
+)
+
+(define-private (get-single-version-info (version uint))
+    {
+        version: version,
+        exists: (is-some (map-get? data-version-history { data-id: u0, version: version })),
+    }
+)
+
+(define-read-only (get-version-timeline (data-id uint) (start-version uint) (end-version uint))
+    (let (
+            (version-range (unwrap-panic (slice? (list u0 u1 u2 u3 u4 u5 u6 u7 u8 u9) start-version (+ (- end-version start-version) u1))))
+        )
+        (asserts! (<= (- end-version start-version) u10) err-unauthorized)
+        (ok version-range)
+    )
+)
+
+(define-public (verify-version-integrity (data-id uint) (version uint))
+    (let (
+            (version-info (unwrap! (map-get? data-version-history { data-id: data-id, version: version }) err-version-not-found))
+            (stored-hash (get data-hash version-info))
+            (content (get content version-info))
+            (computed-hash (generate-data-hash content))
+        )
+        (ok {
+            version: version,
+            stored-hash: stored-hash,
+            computed-hash: computed-hash,
+            is-valid: (is-eq stored-hash computed-hash),
+        })
+    )
+)
+
+(define-read-only (get-total-versions-stat)
+    (ok {
+        total-versions-created: (var-get total-versions-created),
+        contract-active: (var-get contract-active),
+    })
+)
+
+(define-public (delete-version-history (data-id uint) (version uint))
+    (let ((data-info (unwrap! (map-get? data-registry { data-id: data-id }) err-not-found)))
+        (asserts! (is-contract-active) err-owner-only)
+        (asserts! (or (is-eq tx-sender (get owner data-info)) (is-owner tx-sender)) err-unauthorized)
+        
+        (map-delete data-version-history { data-id: data-id, version: version })
+        (ok true)
+    )
+)
+
+(define-public (create-manual-version (data-id uint) (reason (string-ascii 128)))
+    (let (
+            (data-info (unwrap! (map-get? data-registry { data-id: data-id }) err-not-found))
+            (content-info (unwrap! (map-get? data-content { data-id: data-id }) err-not-found))
+            (current-version (get current-version data-info))
+            (content (get content content-info))
+            (data-hash (get data-hash data-info))
+        )
+        (asserts! (is-contract-active) err-owner-only)
+        (asserts! (is-eq tx-sender (get owner data-info)) err-unauthorized)
+
+        (create-version-snapshot data-id content data-hash current-version reason)
+
+        (map-set data-registry { data-id: data-id }
+            (merge data-info {
+                current-version: (+ current-version u1),
+            })
+        )
+
+        (let ((metadata (default-to { total-versions: u0, last-version-timestamp: u0 }
+                (map-get? version-metadata { data-id: data-id })))
+              (current-time (unwrap-panic (get-stacks-block-info? time (- stacks-block-height u1)))))
+            (map-set version-metadata
+                { data-id: data-id }
+                {
+                    total-versions: (+ (get total-versions metadata) u1),
+                    last-version-timestamp: current-time,
+                }
+            )
+        )
+
+        (ok (+ current-version u1))
+    )
 )

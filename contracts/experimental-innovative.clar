@@ -848,7 +848,7 @@
     (let ((data-info (map-get? data-registry { data-id: data-id })))
         (match data-info
             some-data (ok (get current-version some-data))
-            err-not-found
+            (err u101)
         )
     )
 )
@@ -1042,3 +1042,4 @@
         (ok (+ current-version u1))
     )
 )
+ 

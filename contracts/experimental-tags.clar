@@ -56,3 +56,49 @@
         )
     )
 )
+
+(define-private (remove-one (id uint) (acc (list 50 uint)))
+    (begin
+        (var-set current-target id)
+        (fold remove-target acc (list))
+    )
+)
+
+(define-private (prepare-tagging (id uint) (acc (list 50 uint)))
+    (begin
+        (var-set current-target id)
+        (let ((cleaned (fold remove-target acc (list))))
+            (unwrap-panic (as-max-len? (append cleaned id) u50))
+        )
+    )
+)
+
+(define-public (tag-data-batch (data-ids (list 50 uint)) (tag (string-ascii 64)))
+    (let ((current (default-to { ids: (unwrap-panic (as-max-len? (list) u50)) }
+                (map-get? tags-index { tag: tag }))))
+        (begin
+            (asserts! (is-eq tx-sender contract-owner) err-unauthorized)
+            (let ((ids (get ids current)))
+                (let ((new-ids (fold prepare-tagging data-ids ids)))
+                    (map-set tags-index { tag: tag } { ids: new-ids })
+                    (ok true)
+                )
+            )
+        )
+    )
+)
+
+(define-public (untag-data-batch (data-ids (list 50 uint)) (tag (string-ascii 64)))
+    (let ((entry (map-get? tags-index { tag: tag })))
+        (begin
+            (asserts! (is-some entry) err-not-found)
+            (asserts! (is-eq tx-sender contract-owner) err-unauthorized)
+            (let ((ids (get ids (unwrap-panic entry))))
+                (let ((new-ids (fold remove-one data-ids ids)))
+                    (map-set tags-index { tag: tag } { ids: new-ids })
+                    (ok true)
+                )
+            )
+        )
+    )
+)

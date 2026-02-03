@@ -10,6 +10,8 @@
 (define-constant err-invalid-expiration (err u108))
 (define-constant err-invalid-version (err u109))
 (define-constant err-version-not-found (err u110))
+(define-constant err-slug-exists (err u111))
+(define-constant err-slug-not-found (err u112))
 
 (define-data-var contract-active bool true)
 (define-data-var next-data-id uint u0)
@@ -87,6 +89,16 @@
         total-versions: uint,
         last-version-timestamp: uint,
     }
+)
+
+(define-map slug-index
+    { slug: (string-ascii 64) }
+    { data-id: uint }
+)
+
+(define-map id-slug
+    { data-id: uint }
+    { slug: (string-ascii 64) }
 )
 
 (define-private (generate-data-hash (content (string-utf8 1024)))
@@ -212,6 +224,80 @@
     )
 )
 
+(define-public (set-data-slug
+        (data-id uint)
+        (slug (string-ascii 64))
+    )
+    (let (
+            (data-info (unwrap! (map-get? data-registry { data-id: data-id }) err-not-found))
+            (existing-slug (map-get? id-slug { data-id: data-id }))
+            (slug-entry (map-get? slug-index { slug: slug }))
+        )
+        (asserts! (is-contract-active) err-owner-only)
+        (asserts! (or (is-eq tx-sender (get owner data-info)) (is-owner tx-sender)) err-unauthorized)
+        (asserts! (is-none slug-entry) err-slug-exists)
+        (match existing-slug
+            some-slug (map-delete slug-index { slug: (get slug some-slug) })
+            true
+        )
+        (asserts! (map-set id-slug { data-id: data-id } { slug: slug }) err-unauthorized)
+        (asserts! (map-set slug-index { slug: slug } { data-id: data-id }) err-unauthorized)
+        (ok true)
+    )
+)
+
+(define-read-only (get-data-id-by-slug (slug (string-ascii 64)))
+    (map-get? slug-index { slug: slug })
+)
+
+(define-read-only (get-data-content-by-slug (slug (string-ascii 64)))
+    (let ((entry (map-get? slug-index { slug: slug })))
+        (match entry
+            some-entry (let ((data-id (get data-id some-entry)))
+                (if (can-access-data tx-sender data-id)
+                    (if (is-data-expired data-id)
+                        err-data-expired
+                        (ok (map-get? data-content { data-id: data-id }))
+                    )
+                    err-unauthorized
+                )
+            )
+            err-slug-not-found
+        )
+    )
+)
+
+(define-public (update-data-by-slug
+        (slug (string-ascii 64))
+        (new-content (string-utf8 1024))
+    )
+    (let (
+            (entry (map-get? slug-index { slug: slug }))
+        )
+        (match entry
+            some-entry (let (
+                    (data-id (get data-id some-entry))
+                    (data-info (unwrap! (map-get? data-registry { data-id: data-id }) err-not-found))
+                    (new-hash (generate-data-hash new-content))
+                    (current-time (unwrap-panic (get-stacks-block-info? time (- stacks-block-height u1))))
+                )
+                (asserts! (is-contract-active) err-owner-only)
+                (asserts! (is-eq tx-sender (get owner data-info)) err-unauthorized)
+                (asserts! (map-set data-content { data-id: data-id } { content: new-content }) err-unauthorized)
+                (map-set data-registry { data-id: data-id }
+                    (merge data-info {
+                        data-hash: new-hash,
+                        timestamp: current-time,
+                        verified: false,
+                    })
+                )
+                (ok true)
+            )
+            err-slug-not-found
+        )
+    )
+)
+
 (define-public (store-data
         (content (string-utf8 1024))
         (description (string-ascii 256))
@@ -224,8 +310,7 @@
         )
         (asserts! (is-contract-active) err-owner-only)
         (asserts! (<= access-level u3) err-unauthorized)
-
-        (map-set data-registry { data-id: data-id } {
+        (asserts! (map-set data-registry { data-id: data-id } {
             owner: tx-sender,
             data-hash: content-hash,
             timestamp: current-time,
@@ -234,9 +319,8 @@
             description: description,
             expires-at: none,
             current-version: u0,
-        })
-
-        (map-set data-content { data-id: data-id } { content: content })
+        }) err-unauthorized)
+        (asserts! (map-set data-content { data-id: data-id } { content: content }) err-unauthorized)
 
         (var-set total-data-entries (+ (var-get total-data-entries) u1))
         (ok data-id)
@@ -258,7 +342,7 @@
         (asserts! (<= access-level u3) err-unauthorized)
         (asserts! (validate-expiration-time expiry-time) err-invalid-expiration)
 
-        (map-set data-registry { data-id: data-id } {
+        (asserts! (map-set data-registry { data-id: data-id } {
             owner: tx-sender,
             data-hash: content-hash,
             timestamp: current-time,
@@ -267,9 +351,8 @@
             description: description,
             expires-at: (some expiry-time),
             current-version: u0,
-        })
-
-        (map-set data-content { data-id: data-id } { content: content })
+        }) err-unauthorized)
+        (asserts! (map-set data-content { data-id: data-id } { content: content }) err-unauthorized)
 
         (var-set total-data-entries (+ (var-get total-data-entries) u1))
         (ok data-id)
@@ -498,7 +581,7 @@
         )
         (if (<= (get access-level data-item) u3)
             (begin
-                (map-set data-registry { data-id: data-id } {
+                (asserts! (map-set data-registry { data-id: data-id } {
                     owner: tx-sender,
                     data-hash: content-hash,
                     timestamp: current-time,
@@ -507,9 +590,8 @@
                     description: (get description data-item),
                     expires-at: none,
                     current-version: u0,
-                })
-
-                (map-set data-content { data-id: data-id } { content: (get content data-item) })
+                }) err-unauthorized)
+                (asserts! (map-set data-content { data-id: data-id } { content: (get content data-item) }) err-unauthorized)
 
                 (var-set total-data-entries (+ (var-get total-data-entries) u1))
                 (ok data-id)
@@ -623,7 +705,7 @@
         (asserts! (is-contract-active) err-owner-only)
         (asserts! (is-authorized-verifier tx-sender) err-unauthorized)
 
-        (map-set data-registry { data-id: checkpoint-id } {
+        (asserts! (map-set data-registry { data-id: checkpoint-id } {
             owner: tx-sender,
             data-hash: checkpoint-hash,
             timestamp: current-time,
@@ -632,9 +714,8 @@
             description: checkpoint-name,
             expires-at: none,
             current-version: u0,
-        })
-
-        (map-set data-content { data-id: checkpoint-id } { content: checkpoint-data })
+        }) err-unauthorized)
+        (asserts! (map-set data-content { data-id: checkpoint-id } { content: checkpoint-data }) err-unauthorized)
 
         (var-set total-data-entries (+ (var-get total-data-entries) u1))
         (ok checkpoint-id)
@@ -777,8 +858,8 @@
 (define-private (cleanup-single-expired (data-id uint))
     (if (is-data-expired data-id)
         (begin
-            (map-delete data-registry { data-id: data-id })
-            (map-delete data-content { data-id: data-id })
+            (asserts! (map-delete data-registry { data-id: data-id }) err-unauthorized)
+            (asserts! (map-delete data-content { data-id: data-id }) err-unauthorized)
             (var-set expired-data-count (+ (var-get expired-data-count) u1))
             (var-set total-data-entries (- (var-get total-data-entries) u1))
             (ok true)
@@ -873,7 +954,7 @@
         
         (create-version-snapshot data-id old-content old-hash current-version change-reason)
 
-        (map-set data-content { data-id: data-id } { content: new-content })
+        (asserts! (map-set data-content { data-id: data-id } { content: new-content }) err-unauthorized)
 
         (map-set data-registry { data-id: data-id }
             (merge data-info {
@@ -886,13 +967,13 @@
 
         (let ((metadata (default-to { total-versions: u0, last-version-timestamp: u0 }
                 (map-get? version-metadata { data-id: data-id }))))
-            (map-set version-metadata
+            (asserts! (map-set version-metadata
                 { data-id: data-id }
                 {
                     total-versions: (+ (get total-versions metadata) u1),
                     last-version-timestamp: current-time,
                 }
-            )
+            ) err-unauthorized)
         )
 
         (ok new-version)
@@ -912,7 +993,7 @@
         (asserts! (is-eq tx-sender (get owner data-info)) err-unauthorized)
         (asserts! (< version current-version) err-invalid-version)
 
-        (map-set data-content { data-id: data-id } { content: rollback-content })
+        (asserts! (map-set data-content { data-id: data-id } { content: rollback-content }) err-unauthorized)
 
         (map-set data-registry { data-id: data-id }
             (merge data-info {
@@ -1021,22 +1102,22 @@
 
         (create-version-snapshot data-id content data-hash current-version reason)
 
-        (map-set data-registry { data-id: data-id }
+        (asserts! (map-set data-registry { data-id: data-id }
             (merge data-info {
                 current-version: (+ current-version u1),
             })
-        )
+        ) err-unauthorized)
 
         (let ((metadata (default-to { total-versions: u0, last-version-timestamp: u0 }
                 (map-get? version-metadata { data-id: data-id })))
               (current-time (unwrap-panic (get-stacks-block-info? time (- stacks-block-height u1)))))
-            (map-set version-metadata
+            (asserts! (map-set version-metadata
                 { data-id: data-id }
                 {
                     total-versions: (+ (get total-versions metadata) u1),
                     last-version-timestamp: current-time,
                 }
-            )
+            ) err-unauthorized)
         )
 
         (ok (+ current-version u1))
